@@ -1,41 +1,68 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"proxy-tester/internal/handler"
 )
 
 func main() {
-	// Config
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8899"
 	}
 
-	// Logger
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelDebug,
 	}))
 	slog.SetDefault(logger)
 
-	// Routes
+	publicIP := os.Getenv("PUBLIC_IP")
+	if publicIP == "" {
+		logger.Warn("PUBLIC_IP not set, noVNC URLs will use localhost")
+	}
+
 	mux := http.NewServeMux()
 
-	// API handler
-	h := handler.New(logger)
+	h := handler.New(logger, publicIP)
 	h.RegisterRoutes(mux)
 
-	// Static UI
+	// Serve UI
 	mux.HandleFunc("GET /", serveUI)
 
-	// Start
-	addr := fmt.Sprintf(":%s", port)
-	logger.Info("Proxy Tester starting", "addr", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	addr := fmt.Sprintf("0.0.0.0:%s", port)
+	srv := &http.Server{
+		Addr:         addr,
+		Handler:      mux,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 120 * time.Second, // long for SSE streams
+		IdleTimeout:  60 * time.Second,
+	}
+
+	// Graceful shutdown
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		logger.Info("Shutting down...")
+		h.Shutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			logger.Error("Shutdown error", "error", err)
+		}
+	}()
+
+	logger.Info("Proxy Tester starting", "addr", addr, "public_ip", publicIP)
+
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		logger.Error("Server failed", "error", err)
 		os.Exit(1)
 	}
@@ -62,12 +89,14 @@ const uiHTML = `<!DOCTYPE html>
   @keyframes fadeIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
   #log-panel::-webkit-scrollbar { width: 6px; }
   #log-panel::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 3px; }
+  .pulse { animation: pulse 2s infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
 </style>
 </head>
 <body class="bg-gray-950 text-gray-100 min-h-screen">
 <div class="max-w-2xl mx-auto py-10 px-4">
-  <h1 class="text-3xl font-bold text-center mb-2">🔍 Proxy Tester</h1>
-  <p class="text-gray-400 text-center mb-8">Test your proxy with a real browser engine</p>
+  <h1 class="text-3xl font-bold text-center mb-2">🔌 Proxy Tester</h1>
+  <p class="text-gray-400 text-center mb-8">Test & browse with your proxy using a real browser</p>
 
   <div class="bg-gray-900 rounded-xl p-6 shadow-lg border border-gray-800">
     <div class="grid grid-cols-2 gap-4 mb-4">
@@ -90,7 +119,7 @@ const uiHTML = `<!DOCTYPE html>
         <input id="password" type="password" placeholder="••••••" class="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none">
       </div>
     </div>
-    <div class="grid grid-cols-2 gap-4 mb-6">
+    <div class="grid grid-cols-2 gap-4 mb-4">
       <div>
         <label class="block text-sm font-medium text-gray-400 mb-1">Engine</label>
         <select id="engine" class="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none">
@@ -98,15 +127,37 @@ const uiHTML = `<!DOCTYPE html>
           <option value="camoufox">Camoufox (coming soon)</option>
         </select>
       </div>
-      <div class="flex items-end">
-        <button id="test-btn" onclick="runTest()" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-          🚀 Test Proxy
-        </button>
-      </div>
+    </div>
+
+    <!-- Action Buttons -->
+    <div class="grid grid-cols-2 gap-3 mb-6">
+      <button id="test-btn" onclick="runTest()" class="bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2.5 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+        🧪 Quick Test
+      </button>
+      <button id="launch-btn" onclick="launchBrowser()" class="bg-green-600 hover:bg-green-700 text-white font-semibold py-2.5 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+        🌐 Open Browser
+      </button>
     </div>
 
     <!-- Result Banner -->
     <div id="result-banner" class="hidden mb-4 p-4 rounded-lg text-center font-semibold"></div>
+
+    <!-- Active Session Banner -->
+    <div id="session-banner" class="hidden mb-4 p-4 rounded-xl bg-green-900/30 border border-green-700">
+      <div class="flex items-center justify-between mb-2">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 bg-green-400 rounded-full pulse"></span>
+          <span class="text-green-300 font-semibold">Browser Session Active</span>
+        </div>
+        <button onclick="stopSession()" class="text-red-400 hover:text-red-300 text-sm font-medium px-3 py-1 rounded border border-red-700 hover:bg-red-900/30 transition-colors">
+          ✕ Stop
+        </button>
+      </div>
+      <p class="text-gray-400 text-sm mb-2">Proxy: <span id="session-proxy" class="text-white font-mono"></span></p>
+      <a id="session-link" href="#" target="_blank" class="inline-block bg-green-600 hover:bg-green-700 text-white font-semibold py-2 px-6 rounded-lg transition-colors text-sm">
+        🖥️ Open Browser Window →
+      </a>
+    </div>
 
     <!-- Log Panel -->
     <div>
@@ -115,81 +166,25 @@ const uiHTML = `<!DOCTYPE html>
         <button onclick="clearLogs()" class="text-xs text-gray-500 hover:text-gray-300 transition-colors">Clear</button>
       </div>
       <div id="log-panel" class="bg-gray-950 border border-gray-800 rounded-lg p-3 h-64 overflow-y-auto font-mono text-xs space-y-1">
-        <div class="text-gray-600">Waiting for test...</div>
+        <div class="text-gray-600">Waiting for action...</div>
       </div>
     </div>
   </div>
 
-  <p class="text-gray-600 text-center text-xs mt-6">Proxy Tester v1.0 — enowX AI</p>
+  <p class="text-gray-600 text-center text-xs mt-6">Proxy Tester v2.0 — enowX AI</p>
 </div>
 
 <script>
-function runTest() {
-  const btn = document.getElementById('test-btn');
-  const logPanel = document.getElementById('log-panel');
-  const banner = document.getElementById('result-banner');
+let currentSessionId = null;
 
-  const host = document.getElementById('host').value.trim();
-  const port = document.getElementById('port').value.trim();
-  const username = document.getElementById('username').value.trim();
-  const password = document.getElementById('password').value.trim();
-  const engine = document.getElementById('engine').value;
-
-  if (!host || !port) {
-    alert('Host and Port are required');
-    return;
-  }
-
-  // Reset UI
-  btn.disabled = true;
-  btn.textContent = '⏳ Testing...';
-  banner.className = 'hidden mb-4 p-4 rounded-lg text-center font-semibold';
-  logPanel.innerHTML = '';
-
-  const body = JSON.stringify({ host, port, username, password, engine });
-
-  fetch('/api/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
-    .then(response => {
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      function read() {
-        reader.read().then(({ done, value }) => {
-          if (done) {
-            btn.disabled = false;
-            btn.textContent = '🚀 Test Proxy';
-            return;
-          }
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop();
-
-          let eventType = '';
-          for (const line of lines) {
-            if (line.startsWith('event: ')) {
-              eventType = line.slice(7).trim();
-            } else if (line.startsWith('data: ')) {
-              const data = JSON.parse(line.slice(6));
-              if (eventType === 'log') {
-                addLog(data.level, data.msg);
-              } else if (eventType === 'result') {
-                showResult(data);
-              } else if (eventType === 'error') {
-                showError(data.error);
-              }
-            }
-          }
-          read();
-        });
-      }
-      read();
-    })
-    .catch(err => {
-      showError(err.message);
-      btn.disabled = false;
-      btn.textContent = '🚀 Test Proxy';
-    });
+function getFields() {
+  return {
+    host: document.getElementById('host').value.trim(),
+    port: document.getElementById('port').value.trim(),
+    username: document.getElementById('username').value.trim(),
+    password: document.getElementById('password').value.trim(),
+    engine: document.getElementById('engine').value,
+  };
 }
 
 function addLog(level, msg) {
@@ -204,9 +199,50 @@ function addLog(level, msg) {
   panel.scrollTop = panel.scrollHeight;
 }
 
-function showResult(data) {
-  const banner = document.getElementById('result-banner');
+// Quick Test (SSE)
+function runTest() {
   const btn = document.getElementById('test-btn');
+  const banner = document.getElementById('result-banner');
+  const fields = getFields();
+
+  if (!fields.host || !fields.port) { alert('Host and Port are required'); return; }
+
+  btn.disabled = true;
+  btn.textContent = '⏳ Testing...';
+  banner.className = 'hidden';
+  document.getElementById('log-panel').innerHTML = '';
+
+  fetch('/api/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields) })
+    .then(response => {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      function read() {
+        reader.read().then(({ done, value }) => {
+          if (done) { btn.disabled = false; btn.textContent = '🧪 Quick Test'; return; }
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+          let eventType = '';
+          for (const line of lines) {
+            if (line.startsWith('event: ')) eventType = line.slice(7).trim();
+            else if (line.startsWith('data: ')) {
+              const data = JSON.parse(line.slice(6));
+              if (eventType === 'log') addLog(data.level, data.msg);
+              else if (eventType === 'result') showTestResult(data);
+              else if (eventType === 'error') showError(data.error);
+            }
+          }
+          read();
+        });
+      }
+      read();
+    })
+    .catch(err => { showError(err.message); btn.disabled = false; btn.textContent = '🧪 Quick Test'; });
+}
+
+function showTestResult(data) {
+  const banner = document.getElementById('result-banner');
   if (data.success) {
     banner.className = 'mb-4 p-4 rounded-lg text-center font-semibold bg-green-900/50 border border-green-700 text-green-300';
     banner.innerHTML = '✅ Proxy Working! IP: <span class="font-mono">' + escapeHtml(data.proxy_ip) + '</span> — Latency: ' + data.latency_ms + 'ms';
@@ -214,8 +250,6 @@ function showResult(data) {
     banner.className = 'mb-4 p-4 rounded-lg text-center font-semibold bg-red-900/50 border border-red-700 text-red-300';
     banner.innerHTML = '❌ Proxy Failed: ' + escapeHtml(data.error || 'Unknown error');
   }
-  btn.disabled = false;
-  btn.textContent = '🚀 Test Proxy';
 }
 
 function showError(msg) {
@@ -224,9 +258,71 @@ function showError(msg) {
   banner.innerHTML = '❌ Error: ' + escapeHtml(msg);
 }
 
+// Launch Browser Session
+function launchBrowser() {
+  const btn = document.getElementById('launch-btn');
+  const fields = getFields();
+
+  if (!fields.host || !fields.port) { alert('Host and Port are required'); return; }
+
+  btn.disabled = true;
+  btn.textContent = '⏳ Launching...';
+  addLog('info', 'Launching proxied browser session...');
+
+  fetch('/api/launch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields) })
+    .then(r => r.json())
+    .then(data => {
+      if (data.error) {
+        addLog('error', data.error);
+        showError(data.error);
+        btn.disabled = false;
+        btn.textContent = '🌐 Open Browser';
+        return;
+      }
+
+      currentSessionId = data.session_id;
+      addLog('info', '✅ Browser session started: ' + data.session_id);
+      addLog('info', '🔗 noVNC URL: ' + data.novnc_url);
+
+      // Show session banner
+      const sessionBanner = document.getElementById('session-banner');
+      sessionBanner.classList.remove('hidden');
+      document.getElementById('session-proxy').textContent = fields.host + ':' + fields.port;
+      document.getElementById('session-link').href = data.novnc_url;
+
+      // Open in new window
+      window.open(data.novnc_url, '_blank', 'width=1300,height=850,menubar=no,toolbar=no');
+
+      btn.disabled = false;
+      btn.textContent = '🌐 Open Browser';
+    })
+    .catch(err => {
+      addLog('error', 'Launch failed: ' + err.message);
+      showError(err.message);
+      btn.disabled = false;
+      btn.textContent = '🌐 Open Browser';
+    });
+}
+
+// Stop Session
+function stopSession() {
+  if (!currentSessionId) return;
+
+  addLog('info', 'Stopping session ' + currentSessionId + '...');
+
+  fetch('/api/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: currentSessionId }) })
+    .then(r => r.json())
+    .then(data => {
+      addLog('info', '🛑 Session stopped');
+      document.getElementById('session-banner').classList.add('hidden');
+      currentSessionId = null;
+    })
+    .catch(err => addLog('error', 'Stop failed: ' + err.message));
+}
+
 function clearLogs() {
-  document.getElementById('log-panel').innerHTML = '<div class="text-gray-600">Waiting for test...</div>';
-  document.getElementById('result-banner').className = 'hidden mb-4 p-4 rounded-lg text-center font-semibold';
+  document.getElementById('log-panel').innerHTML = '<div class="text-gray-600">Waiting for action...</div>';
+  document.getElementById('result-banner').className = 'hidden';
 }
 
 function escapeHtml(s) {

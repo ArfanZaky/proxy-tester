@@ -12,7 +12,7 @@ func NewCamoufox() *CamoufoxEngine { return &CamoufoxEngine{} }
 
 func (c *CamoufoxEngine) Name() string { return "camoufox" }
 
-func (c *CamoufoxEngine) Test(ctx context.Context, proxyURL string, logFn LogFunc) (*Result, error) {
+func (c *CamoufoxEngine) Test(ctx context.Context, proxyInfo ProxyInfo, logFn LogFunc) (*Result, error) {
 	logFn("warn", "Camoufox engine is not yet implemented")
 	return &Result{
 		Engine: "camoufox",

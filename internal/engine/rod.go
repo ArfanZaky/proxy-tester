@@ -19,7 +19,7 @@ func NewRod() *RodEngine { return &RodEngine{} }
 
 func (r *RodEngine) Name() string { return "rod" }
 
-func (r *RodEngine) Test(ctx context.Context, proxyURL string, logFn LogFunc) (*Result, error) {
+func (r *RodEngine) Test(ctx context.Context, proxyInfo ProxyInfo, logFn LogFunc) (*Result, error) {
 	result := &Result{Engine: "rod"}
 
 	logFn("info", "Initializing Chromium via rod...")
@@ -31,10 +31,10 @@ func (r *RodEngine) Test(ctx context.Context, proxyURL string, logFn LogFunc) (*
 	}
 	logFn("info", fmt.Sprintf("Using browser: %s", path))
 
-	// Launch with proxy
+	// Launch with proxy — only pass host:port, NOT credentials in cmdline
 	u, err := launcher.New().
 		Bin(path).
-		Set("proxy-server", proxyURL).
+		Set("proxy-server", fmt.Sprintf("http://%s", proxyInfo.HostPort)).
 		Set("no-sandbox", "").
 		Set("disable-gpu", "").
 		Set("disable-dev-shm-usage", "").
@@ -46,7 +46,7 @@ func (r *RodEngine) Test(ctx context.Context, proxyURL string, logFn LogFunc) (*
 		return result, nil
 	}
 
-	logFn("info", fmt.Sprintf("Browser launched, proxy: %s", maskProxyURL(proxyURL)))
+	logFn("info", fmt.Sprintf("Browser launched, proxy: %s", proxyInfo.HostPort))
 
 	browser := rod.New().ControlURL(u)
 	if err := browser.Connect(); err != nil {
@@ -58,6 +58,12 @@ func (r *RodEngine) Test(ctx context.Context, proxyURL string, logFn LogFunc) (*
 		logFn("info", "Closing browser...")
 		_ = browser.Close()
 	}()
+
+	// Handle proxy authentication via CDP if credentials are provided
+	if proxyInfo.HasAuth {
+		logFn("info", fmt.Sprintf("Setting up proxy auth for user %q", proxyInfo.Username))
+		go browser.MustHandleAuth(proxyInfo.Username, proxyInfo.Password)()
+	}
 
 	// Navigate to IP check service
 	ipCheckURL := "https://httpbin.org/ip"
