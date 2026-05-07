@@ -1,3 +1,4 @@
 proxy-tester
 *.log
-/tmp/
+*.exe
+.env
